@@ -1,0 +1,1225 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express, { type Router } from 'express';
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  authenticateAdminToken,
+  createAdminSession,
+  extractBearerToken,
+  makeRequireAdmin,
+  revokeAdminSession,
+  verifyPassword,
+  type AdminRequest,
+} from './auth.ts';
+import { UPLOADS_DIR } from './db.ts';
+import {
+  computeUnitPrice,
+  formatOrderCode,
+  isValidSafeHttpUrl,
+  normalizeOrderCode,
+  normalizeSelectedVariants,
+  sanitizeNotes,
+  VALID_ORDER_STATUS_TRANSITIONS,
+} from '../src/lib/pricing.ts';
+import type {
+  MenuVariantsConfig,
+  Order,
+  OrderItem,
+  OrderStatus,
+  OrderType,
+  SelectedVariants,
+} from '../src/lib/types.ts';
+
+function parseJsonSafe<T>(raw: string, fallback: T): T {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function hydrateOrder(db: DatabaseSync, orderRow: Record<string, unknown>): Order {
+  const itemsRows = db
+    .prepare(
+      `SELECT id, order_id, menu_id, menu_name_snapshot, selected_variants, notes, quantity, unit_price, subtotal
+       FROM order_items WHERE order_id = ? ORDER BY id ASC`
+    )
+    .all(Number(orderRow.id)) as Array<Record<string, unknown>>;
+
+  const items: OrderItem[] = itemsRows.map((it) => ({
+    id: Number(it.id),
+    order_id: Number(it.order_id),
+    menu_id: Number(it.menu_id),
+    menu_name_snapshot: String(it.menu_name_snapshot),
+    selected_variants: parseJsonSafe<SelectedVariants>(
+      String(it.selected_variants || '{}'),
+      {}
+    ),
+    notes: String(it.notes || ''),
+    quantity: Number(it.quantity),
+    unit_price: Number(it.unit_price),
+    subtotal: Number(it.subtotal),
+  }));
+
+  return {
+    id: Number(orderRow.id),
+    order_code: String(orderRow.order_code),
+    customer_name: String(orderRow.customer_name),
+    customer_whatsapp: String(orderRow.customer_whatsapp),
+    order_type: String(orderRow.order_type) as OrderType,
+    table_number: orderRow.table_number ? String(orderRow.table_number) : null,
+    payment_method: String(orderRow.payment_method),
+    total_amount: Number(orderRow.total_amount),
+    status: String(orderRow.status) as OrderStatus,
+    created_at: String(orderRow.created_at),
+    items,
+  };
+}
+
+function sanitizeVariantsConfig(input: unknown): MenuVariantsConfig {
+  const obj = (input && typeof input === 'object' ? input : {}) as Record<
+    string,
+    unknown
+  >;
+  const temperatures = Array.isArray(obj.temperatures)
+    ? obj.temperatures
+        .map((t) => String(t).trim())
+        .filter((t) => t.length > 0)
+        .slice(0, 6)
+    : [];
+
+  const sizes = Array.isArray(obj.sizes)
+    ? obj.sizes
+        .map((s) => {
+          const item = (s && typeof s === 'object' ? s : {}) as Record<
+            string,
+            unknown
+          >;
+          const label = String(item.label || '').trim();
+          const delta = Number(item.price_delta);
+          return {
+            label,
+            price_delta: Number.isFinite(delta) && delta >= 0 ? Math.round(delta) : 0,
+          };
+        })
+        .filter((s) => s.label.length > 0)
+        .slice(0, 6)
+    : [];
+
+  const sugar_levels = Array.isArray(obj.sugar_levels)
+    ? obj.sugar_levels
+        .map((g) => String(g).trim())
+        .filter((g) => g.length > 0)
+        .slice(0, 6)
+    : [];
+
+  return { temperatures, sizes, sugar_levels };
+}
+
+export function createApiRouter(db: DatabaseSync): Router {
+  const router = express.Router();
+  const requireAdmin = makeRequireAdmin(db);
+
+  // Healthcheck
+  router.get('/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  // Public: Shop Profile
+  router.get('/profile', (_req, res) => {
+    const row = db
+      .prepare('SELECT * FROM shop_profiles ORDER BY id ASC LIMIT 1')
+      .get() as Record<string, unknown> | undefined;
+
+    if (!row) {
+      res.status(404).json({ error: 'Profil kedai belum tersedia.' });
+      return;
+    }
+
+    res.json({
+      id: Number(row.id),
+      name: String(row.name),
+      tagline: String(row.tagline),
+      description: String(row.description),
+      address: String(row.address),
+      maps_url: String(row.maps_url),
+      open_hours: String(row.open_hours),
+      whatsapp_number: String(row.whatsapp_number),
+      instagram_handle: String(row.instagram_handle),
+      hero_banner_url: String(row.hero_banner_url),
+      payment_methods: parseJsonSafe<string[]>(String(row.payment_methods), [
+        'QRIS',
+        'Bayar di Kasir',
+      ]),
+    });
+  });
+
+  // Public: Categories
+  router.get('/categories', (_req, res) => {
+    const rows = db
+      .prepare(
+        `SELECT c.id, c.name, c.sort_order,
+                COUNT(CASE WHEN m.is_deleted = 0 THEN 1 END) AS menu_count
+         FROM categories c
+         LEFT JOIN menus m ON m.category_id = c.id
+         GROUP BY c.id
+         ORDER BY c.sort_order ASC, c.id ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    res.json(
+      rows.map((r) => ({
+        id: Number(r.id),
+        name: String(r.name),
+        sort_order: Number(r.sort_order),
+        menu_count: Number(r.menu_count),
+      }))
+    );
+  });
+
+  // Public: Menus (supports ?category= and ?search=)
+  router.get('/menus', (req, res) => {
+    const categoryParam = String(req.query.category || '').trim();
+    const searchParam = String(req.query.search || '').trim().toLowerCase();
+
+    let sql = `
+      SELECT m.id, m.category_id, c.name AS category_name, m.name, m.description,
+             m.base_price, m.image_url, m.is_available, m.is_best_seller, m.variants
+      FROM menus m
+      JOIN categories c ON c.id = m.category_id
+      WHERE m.is_deleted = 0
+    `;
+    const params: Array<string | number> = [];
+
+    if (categoryParam && categoryParam !== 'all') {
+      const parsedId = Number(categoryParam);
+      if (Number.isInteger(parsedId) && parsedId > 0) {
+        sql += ' AND m.category_id = ?';
+        params.push(parsedId);
+      } else {
+        sql += ' AND LOWER(c.name) = ?';
+        params.push(categoryParam.toLowerCase());
+      }
+    }
+
+    if (searchParam) {
+      sql += ' AND (LOWER(m.name) LIKE ? OR LOWER(m.description) LIKE ?)';
+      const like = `%${searchParam}%`;
+      params.push(like, like);
+    }
+
+    sql += ' ORDER BY c.sort_order ASC, m.is_best_seller DESC, m.id ASC';
+
+    const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    res.json(
+      rows.map((r) => ({
+        id: Number(r.id),
+        category_id: Number(r.category_id),
+        category_name: String(r.category_name),
+        name: String(r.name),
+        description: String(r.description),
+        base_price: Number(r.base_price),
+        image_url: String(r.image_url || ''),
+        is_available: Boolean(r.is_available),
+        is_best_seller: Boolean(r.is_best_seller),
+        variants: parseJsonSafe<MenuVariantsConfig>(String(r.variants), {
+          temperatures: [],
+          sizes: [],
+          sugar_levels: [],
+        }),
+      }))
+    );
+  });
+
+  // Public: Create Order (strict server validation & stock check + atomic transaction)
+  router.post('/orders', (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+
+    const customerName = String(body.customer_name || '').trim();
+    const customerWhatsapp = String(body.customer_whatsapp || '').trim();
+    const orderType = String(body.order_type || '').trim();
+    const tableNumber = body.table_number
+      ? String(body.table_number).trim()
+      : null;
+    const paymentMethod = String(body.payment_method || '').trim();
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+
+    if (!customerName || customerName.length < 2) {
+      res.status(400).json({ error: 'Nama pemesan wajib diisi (minimal 2 karakter).' });
+      return;
+    }
+
+    const digitsOnly = customerWhatsapp.replace(/[^\d]/g, '');
+    if (!customerWhatsapp || digitsOnly.length < 8 || digitsOnly.length > 16) {
+      res
+        .status(400)
+        .json({ error: 'Nomor WhatsApp tidak valid (8–16 digit angka).' });
+      return;
+    }
+
+    if (orderType !== 'dine_in' && orderType !== 'takeaway') {
+      res.status(400).json({ error: 'Tipe pesanan harus Dine-in atau Takeaway.' });
+      return;
+    }
+
+    if (orderType === 'dine_in' && (!tableNumber || tableNumber.length === 0)) {
+      res.status(400).json({ error: 'Nomor meja wajib diisi untuk pesanan Dine-in.' });
+      return;
+    }
+
+    // Validate payment method against active shop profile
+    const profileRow = db
+      .prepare('SELECT payment_methods FROM shop_profiles ORDER BY id ASC LIMIT 1')
+      .get() as { payment_methods: string } | undefined;
+    const allowedPayments = parseJsonSafe<string[]>(
+      profileRow?.payment_methods || '[]',
+      ['QRIS', 'Transfer Bank', 'Bayar di Kasir']
+    );
+    if (!paymentMethod || !allowedPayments.includes(paymentMethod)) {
+      res.status(400).json({
+        error: 'Metode pembayaran tidak tersedia atau tidak valid.',
+      });
+      return;
+    }
+
+    if (rawItems.length === 0) {
+      res.status(400).json({ error: 'Keranjang belanja masih kosong.' });
+      return;
+    }
+
+    // Validate each requested item structure first
+    const requestedItems: Array<{
+      menuId: number;
+      quantity: number;
+      selectedVariants: SelectedVariants;
+      notes: string;
+    }> = [];
+
+    for (const raw of rawItems) {
+      const entry = (raw && typeof raw === 'object' ? raw : {}) as Record<
+        string,
+        unknown
+      >;
+      const menuId = Number(entry.menu_id);
+      const quantity = Number(entry.quantity);
+      if (!Number.isInteger(menuId) || menuId <= 0) {
+        res.status(400).json({ error: 'ID menu pada keranjang tidak valid.' });
+        return;
+      }
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
+        res
+          .status(400)
+          .json({ error: 'Kuantitas setiap menu minimal 1 dan maksimal 99.' });
+        return;
+      }
+      const selectedRaw =
+        entry.selected_variants && typeof entry.selected_variants === 'object'
+          ? (entry.selected_variants as SelectedVariants)
+          : {};
+      const notes = sanitizeNotes(String(entry.notes || ''));
+      requestedItems.push({
+        menuId,
+        quantity,
+        selectedVariants: selectedRaw,
+        notes,
+      });
+    }
+
+    // Atomic transaction for stock verification + price recalculation + order creation
+    try {
+      db.exec('BEGIN IMMEDIATE;');
+
+      const unavailableMenuIds: number[] = [];
+      const unavailableNames: string[] = [];
+      const preparedLines: Array<{
+        menuId: number;
+        name: string;
+        variants: SelectedVariants;
+        notes: string;
+        quantity: number;
+        unitPrice: number;
+        subtotal: number;
+      }> = [];
+
+      const selectMenuStmt = db.prepare(
+        `SELECT id, name, base_price, is_available, is_deleted, variants
+         FROM menus WHERE id = ?`
+      );
+
+      for (const reqItem of requestedItems) {
+        const menuRow = selectMenuStmt.get(reqItem.menuId) as
+          | {
+              id: number;
+              name: string;
+              base_price: number;
+              is_available: number;
+              is_deleted: number;
+              variants: string;
+            }
+          | undefined;
+
+        if (!menuRow || menuRow.is_deleted === 1) {
+          unavailableMenuIds.push(reqItem.menuId);
+          unavailableNames.push(`Menu #${reqItem.menuId}`);
+          continue;
+        }
+
+        if (menuRow.is_available !== 1) {
+          unavailableMenuIds.push(menuRow.id);
+          if (!unavailableNames.includes(menuRow.name)) {
+            unavailableNames.push(menuRow.name);
+          }
+          continue;
+        }
+
+        const config = parseJsonSafe<MenuVariantsConfig>(menuRow.variants, {
+          temperatures: [],
+          sizes: [],
+          sugar_levels: [],
+        });
+        const normalizedVariants = normalizeSelectedVariants(
+          config,
+          reqItem.selectedVariants
+        );
+        const unitPrice = computeUnitPrice(
+          Number(menuRow.base_price),
+          config,
+          normalizedVariants
+        );
+        const subtotal = unitPrice * reqItem.quantity;
+
+        preparedLines.push({
+          menuId: menuRow.id,
+          name: menuRow.name,
+          variants: normalizedVariants,
+          notes: reqItem.notes,
+          quantity: reqItem.quantity,
+          unitPrice,
+          subtotal,
+        });
+      }
+
+      if (unavailableMenuIds.length > 0) {
+        db.exec('ROLLBACK;');
+        res.status(400).json({
+          error: `Stok habis untuk menu: ${unavailableNames.join(', ')}. Hapus menu yang habis dari keranjang untuk melanjutkan.`,
+          unavailableMenuIds: [...new Set(unavailableMenuIds)],
+          unavailableNames,
+        });
+        return;
+      }
+
+      const totalAmount = preparedLines.reduce((sum, item) => sum + item.subtotal, 0);
+
+      // Generate unique order_code #ORD-YYYYMMDD-XXX
+      const now = new Date();
+      const yyyy = now.getFullYear();
+      const mm = String(now.getMonth() + 1).padStart(2, '0');
+      const dd = String(now.getDate()).padStart(2, '0');
+      const prefix = `#ORD-${yyyy}${mm}${dd}-`;
+
+      const latestOrder = db
+        .prepare(
+          `SELECT order_code FROM orders WHERE order_code LIKE ? ORDER BY id DESC LIMIT 1`
+        )
+        .get(`${prefix}%`) as { order_code: string } | undefined;
+
+      let nextSeq = 1;
+      if (latestOrder?.order_code) {
+        const suffix = latestOrder.order_code.slice(prefix.length);
+        const parsedSeq = Number.parseInt(suffix, 10);
+        if (Number.isFinite(parsedSeq) && parsedSeq >= 1) {
+          nextSeq = parsedSeq + 1;
+        }
+      }
+      const orderCode = formatOrderCode(now, nextSeq);
+      const createdAt = now.toISOString();
+
+      const insertOrderRes = db
+        .prepare(
+          `INSERT INTO orders (
+            order_code, customer_name, customer_whatsapp, order_type,
+            table_number, payment_method, total_amount, status, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+        )
+        .run(
+          orderCode,
+          customerName,
+          customerWhatsapp,
+          orderType,
+          orderType === 'dine_in' ? tableNumber : null,
+          paymentMethod,
+          totalAmount,
+          createdAt
+        );
+
+      const orderId = Number(insertOrderRes.lastInsertRowid);
+      const insertOrderItem = db.prepare(
+        `INSERT INTO order_items (
+          order_id, menu_id, menu_name_snapshot, selected_variants,
+          notes, quantity, unit_price, subtotal
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      for (const line of preparedLines) {
+        insertOrderItem.run(
+          orderId,
+          line.menuId,
+          line.name,
+          JSON.stringify(line.variants),
+          line.notes,
+          line.quantity,
+          line.unitPrice,
+          line.subtotal
+        );
+      }
+
+      db.exec('COMMIT;');
+
+      const createdRow = db
+        .prepare('SELECT * FROM orders WHERE id = ?')
+        .get(orderId) as Record<string, unknown>;
+      res.status(201).json(hydrateOrder(db, createdRow));
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {
+        // ignore rollback error
+      }
+      console.error('Order creation failed:', err);
+      res.status(500).json({ error: 'Gagal menyimpan pesanan. Silakan coba lagi.' });
+    }
+  });
+
+  // Public: Track Order by Order Code
+  router.get('/orders/:order_code', (req, res) => {
+    const normalized = normalizeOrderCode(req.params.order_code);
+    if (!normalized) {
+      res.status(400).json({ error: 'Kode pesanan wajib diisi.' });
+      return;
+    }
+
+    const row = db
+      .prepare('SELECT * FROM orders WHERE UPPER(order_code) = ?')
+      .get(normalized) as Record<string, unknown> | undefined;
+
+    if (!row) {
+      res.status(404).json({
+        error: `Pesanan dengan kode ${normalized} tidak ditemukan.`,
+      });
+      return;
+    }
+
+    res.json(hydrateOrder(db, row));
+  });
+
+  // ========================
+  // ADMIN AUTH ROUTES
+  // ========================
+
+  router.post('/admin/login', (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const email = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+
+    if (!email || !password) {
+      res.status(400).json({ error: 'Email dan kata sandi wajib diisi.' });
+      return;
+    }
+
+    const user = db
+      .prepare('SELECT id, email, name, password_hash FROM admin_users WHERE email = ?')
+      .get(email) as
+      | { id: number; email: string; name: string; password_hash: string }
+      | undefined;
+
+    if (!user || !verifyPassword(password, user.password_hash)) {
+      res.status(401).json({ error: 'Email atau kata sandi salah.' });
+      return;
+    }
+
+    const session = createAdminSession(db, user.id);
+    res.json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      admin: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+      },
+    });
+  });
+
+  router.post('/admin/logout', (req, res) => {
+    const token = extractBearerToken(req);
+    if (token) {
+      revokeAdminSession(db, token);
+    }
+    res.json({ ok: true });
+  });
+
+  router.get('/admin/me', (req, res) => {
+    const token = extractBearerToken(req);
+    const admin = authenticateAdminToken(db, token);
+    if (!admin) {
+      res.status(401).json({ error: 'Tidak terautentikasi.' });
+      return;
+    }
+    res.json({ admin });
+  });
+
+  // ========================
+  // PROTECTED ADMIN ROUTES
+  // ========================
+
+  // Admin Dashboard Stats
+  router.get('/admin/stats', requireAdmin, (_req: AdminRequest, res) => {
+    const todayPrefix = new Date().toISOString().slice(0, 10);
+
+    const revenueRow = db
+      .prepare(
+        `SELECT COALESCE(SUM(total_amount), 0) AS revenue
+         FROM orders
+         WHERE substr(created_at, 1, 10) = ?
+           AND status IN ('completed', 'processing', 'ready')`
+      )
+      .get(todayPrefix) as { revenue: number };
+
+    const todayOrdersRow = db
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM orders
+         WHERE substr(created_at, 1, 10) = ?`
+      )
+      .get(todayPrefix) as { count: number };
+
+    const activeOrdersRow = db
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM orders
+         WHERE status IN ('pending', 'processing', 'ready')`
+      )
+      .get() as { count: number };
+
+    const bestSellerRow = db
+      .prepare(
+        `SELECT oi.menu_name_snapshot AS name, SUM(oi.quantity) AS total_qty
+         FROM order_items oi
+         JOIN orders o ON o.id = oi.order_id
+         WHERE o.status != 'cancelled'
+         GROUP BY oi.menu_name_snapshot
+         ORDER BY total_qty DESC
+         LIMIT 1`
+      )
+      .get() as { name: string; total_qty: number } | undefined;
+
+    const recentRows = db
+      .prepare(
+        `SELECT * FROM orders
+         ORDER BY CASE WHEN status IN ('pending', 'processing', 'ready') THEN 0 ELSE 1 END,
+                  created_at DESC
+         LIMIT 6`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    res.json({
+      todayRevenue: Number(revenueRow.revenue || 0),
+      todayOrderCount: Number(todayOrdersRow.count || 0),
+      activeOrderCount: Number(activeOrdersRow.count || 0),
+      bestSellingMenu: bestSellerRow
+        ? {
+            name: String(bestSellerRow.name),
+            totalQty: Number(bestSellerRow.total_qty),
+          }
+        : null,
+      recentOrders: recentRows.map((r) => hydrateOrder(db, r)),
+    });
+  });
+
+  // Admin Update Shop Profile
+  router.put('/admin/profile', requireAdmin, (req: AdminRequest, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+
+    const name = String(body.name || '').trim();
+    const tagline = String(body.tagline || '').trim();
+    const description = String(body.description || '').trim();
+    const address = String(body.address || '').trim();
+    const maps_url = String(body.maps_url || '').trim();
+    const open_hours = String(body.open_hours || '').trim();
+    const whatsapp_number = String(body.whatsapp_number || '').trim();
+    const instagram_handle = String(body.instagram_handle || '').trim();
+    const hero_banner_url = String(body.hero_banner_url || '').trim();
+    const paymentMethodsRaw = Array.isArray(body.payment_methods)
+      ? body.payment_methods.map((p) => String(p).trim()).filter(Boolean)
+      : [];
+
+    if (!name || !tagline || !address || !open_hours || !whatsapp_number) {
+      res.status(400).json({
+        error: 'Nama kedai, tagline, alamat, jam buka, dan nomor WhatsApp wajib diisi.',
+      });
+      return;
+    }
+
+    if (maps_url && !isValidSafeHttpUrl(maps_url)) {
+      res.status(400).json({ error: 'URL Google Maps harus diawali http:// atau https://' });
+      return;
+    }
+
+    if (hero_banner_url && !isValidSafeHttpUrl(hero_banner_url)) {
+      res.status(400).json({ error: 'URL banner tidak valid.' });
+      return;
+    }
+
+    if (paymentMethodsRaw.length === 0) {
+      res.status(400).json({ error: 'Pilih minimal 1 metode pembayaran aktif.' });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT id FROM shop_profiles ORDER BY id ASC LIMIT 1')
+      .get() as { id: number } | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Profil kedai tidak ditemukan.' });
+      return;
+    }
+
+    db.prepare(
+      `UPDATE shop_profiles
+       SET name = ?, tagline = ?, description = ?, address = ?, maps_url = ?,
+           open_hours = ?, whatsapp_number = ?, instagram_handle = ?,
+           hero_banner_url = ?, payment_methods = ?
+       WHERE id = ?`
+    ).run(
+      name,
+      tagline,
+      description,
+      address,
+      maps_url,
+      open_hours,
+      whatsapp_number,
+      instagram_handle,
+      hero_banner_url,
+      JSON.stringify(paymentMethodsRaw),
+      existing.id
+    );
+
+    res.json({
+      id: existing.id,
+      name,
+      tagline,
+      description,
+      address,
+      maps_url,
+      open_hours,
+      whatsapp_number,
+      instagram_handle,
+      hero_banner_url,
+      payment_methods: paymentMethodsRaw,
+    });
+  });
+
+  // Admin Categories CRUD
+  router.post('/admin/categories', requireAdmin, (req: AdminRequest, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const name = String(body.name || '').trim();
+    const sortOrder = Number(body.sort_order ?? 0);
+
+    if (!name || name.length < 2) {
+      res.status(400).json({ error: 'Nama kategori minimal 2 karakter.' });
+      return;
+    }
+    if (!Number.isInteger(sortOrder) || sortOrder < 0) {
+      res.status(400).json({ error: 'Urutan kategori harus berupa angka bulat >= 0.' });
+      return;
+    }
+
+    const duplicate = db
+      .prepare('SELECT id FROM categories WHERE LOWER(name) = ?')
+      .get(name.toLowerCase());
+    if (duplicate) {
+      res.status(400).json({ error: `Kategori "${name}" sudah ada.` });
+      return;
+    }
+
+    const result = db
+      .prepare('INSERT INTO categories (name, sort_order) VALUES (?, ?)')
+      .run(name, sortOrder);
+
+    res.status(201).json({
+      id: Number(result.lastInsertRowid),
+      name,
+      sort_order: sortOrder,
+      menu_count: 0,
+    });
+  });
+
+  router.put('/admin/categories/:id', requireAdmin, (req: AdminRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID kategori tidak valid.' });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT id FROM categories WHERE id = ?')
+      .get(id) as { id: number } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Kategori tidak ditemukan.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const name = String(body.name || '').trim();
+    const sortOrder = Number(body.sort_order ?? 0);
+
+    if (!name || name.length < 2) {
+      res.status(400).json({ error: 'Nama kategori minimal 2 karakter.' });
+      return;
+    }
+    if (!Number.isInteger(sortOrder) || sortOrder < 0) {
+      res.status(400).json({ error: 'Urutan kategori harus berupa angka bulat >= 0.' });
+      return;
+    }
+
+    const duplicate = db
+      .prepare('SELECT id FROM categories WHERE LOWER(name) = ? AND id != ?')
+      .get(name.toLowerCase(), id);
+    if (duplicate) {
+      res.status(400).json({ error: `Kategori "${name}" sudah digunakan.` });
+      return;
+    }
+
+    db.prepare('UPDATE categories SET name = ?, sort_order = ? WHERE id = ?').run(
+      name,
+      sortOrder,
+      id
+    );
+
+    const countRow = db
+      .prepare(
+        'SELECT COUNT(*) AS count FROM menus WHERE category_id = ? AND is_deleted = 0'
+      )
+      .get(id) as { count: number };
+
+    res.json({
+      id,
+      name,
+      sort_order: sortOrder,
+      menu_count: Number(countRow.count),
+    });
+  });
+
+  router.delete('/admin/categories/:id', requireAdmin, (req: AdminRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID kategori tidak valid.' });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT id, name FROM categories WHERE id = ?')
+      .get(id) as { id: number; name: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Kategori tidak ditemukan.' });
+      return;
+    }
+
+    const activeMenus = db
+      .prepare(
+        'SELECT COUNT(*) AS count FROM menus WHERE category_id = ? AND is_deleted = 0'
+      )
+      .get(id) as { count: number };
+
+    if (activeMenus.count > 0) {
+      res.status(400).json({
+        error: `Kategori "${existing.name}" tidak dapat dihapus karena masih memiliki ${activeMenus.count} menu aktif. Pindahkan atau hapus menu terlebih dahulu.`,
+      });
+      return;
+    }
+
+    // Remove soft-deleted menu references if any before deleting category
+    db.prepare('DELETE FROM menus WHERE category_id = ? AND is_deleted = 1').run(id);
+    db.prepare('DELETE FROM categories WHERE id = ?').run(id);
+
+    res.json({ ok: true });
+  });
+
+  // Admin Menus CRUD + Image Upload
+  router.get('/admin/menus', requireAdmin, (_req: AdminRequest, res) => {
+    const rows = db
+      .prepare(
+        `SELECT m.id, m.category_id, c.name AS category_name, m.name, m.description,
+                m.base_price, m.image_url, m.is_available, m.is_best_seller, m.variants
+         FROM menus m
+         JOIN categories c ON c.id = m.category_id
+         WHERE m.is_deleted = 0
+         ORDER BY c.sort_order ASC, m.id DESC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    res.json(
+      rows.map((r) => ({
+        id: Number(r.id),
+        category_id: Number(r.category_id),
+        category_name: String(r.category_name),
+        name: String(r.name),
+        description: String(r.description),
+        base_price: Number(r.base_price),
+        image_url: String(r.image_url || ''),
+        is_available: Boolean(r.is_available),
+        is_best_seller: Boolean(r.is_best_seller),
+        variants: parseJsonSafe<MenuVariantsConfig>(String(r.variants), {
+          temperatures: [],
+          sizes: [],
+          sugar_levels: [],
+        }),
+      }))
+    );
+  });
+
+  router.post('/admin/upload', requireAdmin, (req: AdminRequest, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const mimeType = String(body.mimeType || '').toLowerCase();
+    const base64Data = String(body.data || '');
+
+    const extMap: Record<string, string> = {
+      'image/jpeg': 'jpg',
+      'image/jpg': 'jpg',
+      'image/png': 'png',
+      'image/webp': 'webp',
+    };
+
+    const ext = extMap[mimeType];
+    if (!ext) {
+      res.status(400).json({
+        error: 'Format gambar harus JPG, PNG, atau WEBP.',
+      });
+      return;
+    }
+
+    const stripped = base64Data.replace(/^data:image\/[a-zA-Z+]+;base64,/, '');
+    if (!stripped) {
+      res.status(400).json({ error: 'Data gambar kosong.' });
+      return;
+    }
+
+    const buffer = Buffer.from(stripped, 'base64');
+    if (buffer.length === 0 || buffer.length > 2 * 1024 * 1024) {
+      res.status(400).json({
+        error: 'Ukuran file gambar maksimal 2 MB.',
+      });
+      return;
+    }
+
+    const filename = `menu_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${ext}`;
+    const targetPath = path.resolve(UPLOADS_DIR, filename);
+    if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
+      res.status(400).json({ error: 'Path upload tidak valid.' });
+      return;
+    }
+
+    fs.writeFileSync(targetPath, buffer);
+    res.status(201).json({ url: `/uploads/${filename}` });
+  });
+
+  router.post('/admin/menus', requireAdmin, (req: AdminRequest, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+
+    const categoryId = Number(body.category_id);
+    const name = String(body.name || '').trim();
+    const description = String(body.description || '').trim();
+    const basePrice = Number(body.base_price);
+    const imageUrl = String(body.image_url || '').trim();
+    const isAvailable = body.is_available === undefined ? true : Boolean(body.is_available);
+    const isBestSeller = Boolean(body.is_best_seller);
+    const variants = sanitizeVariantsConfig(body.variants);
+
+    if (!Number.isInteger(categoryId) || categoryId <= 0) {
+      res.status(400).json({ error: 'Kategori wajib dipilih.' });
+      return;
+    }
+    const categoryRow = db
+      .prepare('SELECT id, name FROM categories WHERE id = ?')
+      .get(categoryId) as { id: number; name: string } | undefined;
+    if (!categoryRow) {
+      res.status(400).json({ error: 'Kategori yang dipilih tidak ditemukan.' });
+      return;
+    }
+
+    if (!name || name.length < 2) {
+      res.status(400).json({ error: 'Nama menu wajib diisi (minimal 2 karakter).' });
+      return;
+    }
+    if (!description || description.length < 5) {
+      res.status(400).json({ error: 'Deskripsi menu wajib diisi (minimal 5 karakter).' });
+      return;
+    }
+    if (!Number.isFinite(basePrice) || basePrice < 0) {
+      res.status(400).json({ error: 'Harga dasar harus berupa angka >= 0.' });
+      return;
+    }
+    if (imageUrl && !isValidSafeHttpUrl(imageUrl)) {
+      res.status(400).json({ error: 'URL gambar tidak valid.' });
+      return;
+    }
+
+    const cleanPrice = Math.round(basePrice);
+    const result = db
+      .prepare(
+        `INSERT INTO menus (
+          category_id, name, description, base_price, image_url,
+          is_available, is_best_seller, is_deleted, variants
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
+      )
+      .run(
+        categoryId,
+        name,
+        description,
+        cleanPrice,
+        imageUrl,
+        isAvailable ? 1 : 0,
+        isBestSeller ? 1 : 0,
+        JSON.stringify(variants)
+      );
+
+    res.status(201).json({
+      id: Number(result.lastInsertRowid),
+      category_id: categoryId,
+      category_name: categoryRow.name,
+      name,
+      description,
+      base_price: cleanPrice,
+      image_url: imageUrl,
+      is_available: isAvailable,
+      is_best_seller: isBestSeller,
+      variants,
+    });
+  });
+
+  router.put('/admin/menus/:id', requireAdmin, (req: AdminRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID menu tidak valid.' });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT id FROM menus WHERE id = ? AND is_deleted = 0')
+      .get(id) as { id: number } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Menu tidak ditemukan.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+
+    const categoryId = Number(body.category_id);
+    const name = String(body.name || '').trim();
+    const description = String(body.description || '').trim();
+    const basePrice = Number(body.base_price);
+    const imageUrl = String(body.image_url || '').trim();
+    const isAvailable = Boolean(body.is_available);
+    const isBestSeller = Boolean(body.is_best_seller);
+    const variants = sanitizeVariantsConfig(body.variants);
+
+    if (!Number.isInteger(categoryId) || categoryId <= 0) {
+      res.status(400).json({ error: 'Kategori wajib dipilih.' });
+      return;
+    }
+    const categoryRow = db
+      .prepare('SELECT id, name FROM categories WHERE id = ?')
+      .get(categoryId) as { id: number; name: string } | undefined;
+    if (!categoryRow) {
+      res.status(400).json({ error: 'Kategori tidak ditemukan.' });
+      return;
+    }
+    if (!name || name.length < 2) {
+      res.status(400).json({ error: 'Nama menu minimal 2 karakter.' });
+      return;
+    }
+    if (!description || description.length < 5) {
+      res.status(400).json({ error: 'Deskripsi menu minimal 5 karakter.' });
+      return;
+    }
+    if (!Number.isFinite(basePrice) || basePrice < 0) {
+      res.status(400).json({ error: 'Harga dasar harus >= 0.' });
+      return;
+    }
+    if (imageUrl && !isValidSafeHttpUrl(imageUrl)) {
+      res.status(400).json({ error: 'URL gambar tidak valid.' });
+      return;
+    }
+
+    const cleanPrice = Math.round(basePrice);
+    db.prepare(
+      `UPDATE menus
+       SET category_id = ?, name = ?, description = ?, base_price = ?,
+           image_url = ?, is_available = ?, is_best_seller = ?, variants = ?
+       WHERE id = ?`
+    ).run(
+      categoryId,
+      name,
+      description,
+      cleanPrice,
+      imageUrl,
+      isAvailable ? 1 : 0,
+      isBestSeller ? 1 : 0,
+      JSON.stringify(variants),
+      id
+    );
+
+    res.json({
+      id,
+      category_id: categoryId,
+      category_name: categoryRow.name,
+      name,
+      description,
+      base_price: cleanPrice,
+      image_url: imageUrl,
+      is_available: isAvailable,
+      is_best_seller: isBestSeller,
+      variants,
+    });
+  });
+
+  router.patch('/admin/menus/:id/stock', requireAdmin, (req: AdminRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID menu tidak valid.' });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT id, is_available FROM menus WHERE id = ? AND is_deleted = 0')
+      .get(id) as { id: number; is_available: number } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Menu tidak ditemukan.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const nextAvailable =
+      body.is_available !== undefined
+        ? Boolean(body.is_available)
+        : existing.is_available !== 1;
+
+    db.prepare('UPDATE menus SET is_available = ? WHERE id = ?').run(
+      nextAvailable ? 1 : 0,
+      id
+    );
+
+    res.json({ id, is_available: nextAvailable });
+  });
+
+  router.delete('/admin/menus/:id', requireAdmin, (req: AdminRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID menu tidak valid.' });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT id FROM menus WHERE id = ? AND is_deleted = 0')
+      .get(id) as { id: number } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Menu tidak ditemukan.' });
+      return;
+    }
+
+    db.prepare('UPDATE menus SET is_deleted = 1, is_available = 0 WHERE id = ?').run(id);
+    res.json({ ok: true });
+  });
+
+  // Admin Orders Management
+  router.get('/admin/orders', requireAdmin, (req: AdminRequest, res) => {
+    const statusParam = String(req.query.status || '').trim();
+    const dateParam = String(req.query.date || '').trim();
+
+    let sql = 'SELECT * FROM orders WHERE 1=1';
+    const params: string[] = [];
+
+    if (statusParam && statusParam !== 'all') {
+      sql += ' AND status = ?';
+      params.push(statusParam);
+    }
+
+    if (dateParam) {
+      sql += ' AND substr(created_at, 1, 10) = ?';
+      params.push(dateParam);
+    }
+
+    sql += ' ORDER BY created_at DESC, id DESC';
+
+    const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    res.json(rows.map((r) => hydrateOrder(db, r)));
+  });
+
+  router.patch('/admin/orders/:id/status', requireAdmin, (req: AdminRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID pesanan tidak valid.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const nextStatus = String(body.status || '').trim() as OrderStatus;
+
+    const existing = db
+      .prepare('SELECT * FROM orders WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Pesanan tidak ditemukan.' });
+      return;
+    }
+
+    const currentStatus = String(existing.status) as OrderStatus;
+    const allowedNext = VALID_ORDER_STATUS_TRANSITIONS[currentStatus] || [];
+
+    if (!allowedNext.includes(nextStatus)) {
+      res.status(400).json({
+        error: `Perubahan status dari "${currentStatus}" ke "${nextStatus}" tidak diizinkan.`,
+      });
+      return;
+    }
+
+    db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(nextStatus, id);
+    const updated = db
+      .prepare('SELECT * FROM orders WHERE id = ?')
+      .get(id) as Record<string, unknown>;
+    res.json(hydrateOrder(db, updated));
+  });
+
+  return router;
+}

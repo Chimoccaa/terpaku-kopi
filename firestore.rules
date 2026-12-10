@@ -1,0 +1,389 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ========================
+    // Global Hardened Helpers
+    // ========================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateKey(key) {
+      return key is string && key.size() == 8 && key.matches('^[0-9]{8}$');
+    }
+
+    function isValidOrderId(orderId) {
+      return orderId is string && orderId.size() >= 13 && orderId.size() <= 32 && orderId.matches('^ORD-[0-9]{8}-[0-9]{3,}$');
+    }
+
+    function isAdmin() {
+      return (isVerifiedUser() && request.auth.token.email == 'dimsur0818@gmail.com') ||
+        (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidSafeUrl(val, maxLen) {
+      return val is string && val.size() <= maxLen && (val == '' || val.matches('^(/|https?://).*$'));
+    }
+
+    function isValidStatusTransition(fromStatus, toStatus) {
+      return (fromStatus == 'pending' && toStatus in ['processing', 'cancelled']) ||
+        (fromStatus == 'processing' && toStatus in ['ready', 'completed', 'cancelled']) ||
+        (fromStatus == 'ready' && toStatus in ['completed', 'cancelled']);
+    }
+
+    // ========================
+    // Validation Blueprints
+    // ========================
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['email', 'name', 'created_at']) &&
+        data.keys().hasOnly(['email', 'name', 'created_at']) &&
+        isValidString(data.email, 5, 160) &&
+        isValidString(data.name, 2, 80) &&
+        data.created_at is timestamp;
+    }
+
+    function isValidAppMeta(data) {
+      return data.keys().hasAll(['seeded', 'seeded_by', 'seeded_at']) &&
+        data.keys().hasOnly(['seeded', 'seeded_by', 'seeded_at']) &&
+        data.seeded is bool &&
+        isValidString(data.seeded_by, 1, 128) &&
+        data.seeded_at is timestamp;
+    }
+
+    function isValidShopProfile(data) {
+      return data.keys().hasAll([
+          'name', 'tagline', 'description', 'address', 'maps_url',
+          'open_hours', 'whatsapp_number', 'instagram_handle',
+          'hero_banner_url', 'payment_methods', 'updated_at'
+        ]) &&
+        data.keys().hasOnly([
+          'name', 'tagline', 'description', 'address', 'maps_url',
+          'open_hours', 'whatsapp_number', 'instagram_handle',
+          'hero_banner_url', 'payment_methods', 'updated_at'
+        ]) &&
+        isValidString(data.name, 2, 100) &&
+        isValidString(data.tagline, 2, 200) &&
+        isValidString(data.description, 0, 1000) &&
+        isValidString(data.address, 3, 250) &&
+        isValidSafeUrl(data.maps_url, 400) &&
+        isValidString(data.open_hours, 3, 100) &&
+        isValidString(data.whatsapp_number, 6, 25) &&
+        isValidString(data.instagram_handle, 0, 60) &&
+        isValidSafeUrl(data.hero_banner_url, 600) &&
+        data.payment_methods is list &&
+        data.payment_methods.size() >= 1 &&
+        data.payment_methods.size() <= 6 &&
+        data.payment_methods[0] is string &&
+        data.payment_methods[0].size() >= 2 &&
+        data.payment_methods[0].size() <= 40 &&
+        data.updated_at is timestamp;
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['name', 'sort_order', 'created_at', 'updated_at']) &&
+        data.keys().hasOnly(['name', 'sort_order', 'created_at', 'updated_at']) &&
+        isValidString(data.name, 2, 60) &&
+        data.sort_order is int &&
+        data.sort_order >= 0 &&
+        data.sort_order <= 9999 &&
+        data.created_at is timestamp &&
+        data.updated_at is timestamp;
+    }
+
+    function isValidVariantsMap(v) {
+      return v is map &&
+        v.keys().hasAll(['temperatures', 'sizes', 'sugar_levels']) &&
+        v.keys().hasOnly(['temperatures', 'sizes', 'sugar_levels']) &&
+        v.temperatures is list && v.temperatures.size() <= 6 &&
+        (v.temperatures.size() == 0 || (v.temperatures[0] is string && v.temperatures[0].size() <= 30)) &&
+        v.sizes is list && v.sizes.size() <= 6 &&
+        (v.sizes.size() == 0 || (v.sizes[0] is map && v.sizes[0].label is string && v.sizes[0].label.size() <= 30 && v.sizes[0].price_delta is int && v.sizes[0].price_delta >= 0)) &&
+        v.sugar_levels is list && v.sugar_levels.size() <= 6 &&
+        (v.sugar_levels.size() == 0 || (v.sugar_levels[0] is string && v.sugar_levels[0].size() <= 30));
+    }
+
+    function isValidMenu(data) {
+      return data.keys().hasAll([
+          'category_id', 'category_name', 'name', 'description',
+          'base_price', 'image_url', 'is_available', 'is_best_seller',
+          'is_deleted', 'variants', 'created_at', 'updated_at'
+        ]) &&
+        data.keys().hasOnly([
+          'category_id', 'category_name', 'name', 'description',
+          'base_price', 'image_url', 'is_available', 'is_best_seller',
+          'is_deleted', 'variants', 'created_at', 'updated_at'
+        ]) &&
+        isValidId(data.category_id) &&
+        isValidString(data.category_name, 2, 60) &&
+        isValidString(data.name, 2, 100) &&
+        isValidString(data.description, 5, 500) &&
+        data.base_price is int &&
+        data.base_price >= 0 &&
+        data.base_price <= 10000000 &&
+        isValidSafeUrl(data.image_url, 600) &&
+        data.is_available is bool &&
+        data.is_best_seller is bool &&
+        data.is_deleted is bool &&
+        isValidVariantsMap(data.variants) &&
+        data.created_at is timestamp &&
+        data.updated_at is timestamp;
+    }
+
+    function isValidOrderCounter(data) {
+      return data.keys().hasAll(['seq', 'updated_at']) &&
+        data.keys().hasOnly(['seq', 'updated_at']) &&
+        data.seq is int &&
+        data.seq >= 1 &&
+        data.seq <= 999999 &&
+        data.updated_at is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll([
+          'order_code', 'customer_name', 'customer_whatsapp', 'order_type',
+          'table_number', 'payment_method', 'total_amount', 'item_count',
+          'status', 'created_date_jakarta', 'created_at', 'updated_at'
+        ]) &&
+        data.keys().hasOnly([
+          'order_code', 'customer_name', 'customer_whatsapp', 'order_type',
+          'table_number', 'payment_method', 'total_amount', 'item_count',
+          'status', 'created_date_jakarta', 'created_at', 'updated_at'
+        ]) &&
+        isValidString(data.order_code, 14, 24) &&
+        data.order_code.matches('^#ORD-[0-9]{8}-[0-9]{3,}$') &&
+        isValidString(data.customer_name, 2, 100) &&
+        isValidString(data.customer_whatsapp, 8, 20) &&
+        data.order_type in ['dine_in', 'takeaway'] &&
+        isValidString(data.table_number, 0, 30) &&
+        (data.order_type == 'takeaway' || data.table_number.size() >= 1) &&
+        isValidString(data.payment_method, 2, 40) &&
+        data.total_amount is int &&
+        data.total_amount >= 0 &&
+        data.total_amount <= 100000000 &&
+        data.item_count is int &&
+        data.item_count >= 1 &&
+        data.item_count <= 50 &&
+        data.status in ['pending', 'processing', 'ready', 'completed', 'cancelled'] &&
+        isValidString(data.created_date_jakarta, 10, 10) &&
+        data.created_date_jakarta.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.created_at is timestamp &&
+        data.updated_at is timestamp;
+    }
+
+    function isValidOrderTracking(data) {
+      return data.keys().hasAll([
+          'order_code', 'customer_display', 'order_type', 'table_number',
+          'payment_method', 'total_amount', 'status', 'created_at', 'updated_at'
+        ]) &&
+        data.keys().hasOnly([
+          'order_code', 'customer_display', 'order_type', 'table_number',
+          'payment_method', 'total_amount', 'status', 'created_at', 'updated_at'
+        ]) &&
+        isValidString(data.order_code, 14, 24) &&
+        data.order_code.matches('^#ORD-[0-9]{8}-[0-9]{3,}$') &&
+        isValidString(data.customer_display, 1, 60) &&
+        data.order_type in ['dine_in', 'takeaway'] &&
+        isValidString(data.table_number, 0, 30) &&
+        isValidString(data.payment_method, 2, 40) &&
+        data.total_amount is int &&
+        data.total_amount >= 0 &&
+        data.total_amount <= 100000000 &&
+        data.status in ['pending', 'processing', 'ready', 'completed', 'cancelled'] &&
+        data.created_at is timestamp &&
+        data.updated_at is timestamp;
+    }
+
+    function isValidOrderItem(data) {
+      return data.keys().hasAll([
+          'order_id', 'menu_id', 'menu_name_snapshot', 'selected_variants',
+          'notes', 'quantity', 'unit_price', 'subtotal'
+        ]) &&
+        data.keys().hasOnly([
+          'order_id', 'menu_id', 'menu_name_snapshot', 'selected_variants',
+          'notes', 'quantity', 'unit_price', 'subtotal'
+        ]) &&
+        isValidOrderId(data.order_id) &&
+        isValidId(data.menu_id) &&
+        isValidString(data.menu_name_snapshot, 2, 100) &&
+        data.selected_variants is map &&
+        data.selected_variants.keys().hasOnly(['temperature', 'size', 'sugar_level']) &&
+        isValidString(data.notes, 0, 100) &&
+        data.quantity is int &&
+        data.quantity >= 1 &&
+        data.quantity <= 99 &&
+        data.unit_price is int &&
+        data.unit_price >= 0 &&
+        data.unit_price <= 10000000 &&
+        data.subtotal is int &&
+        data.subtotal == data.unit_price * data.quantity;
+    }
+
+    // ========================
+    // Collection Rules
+    // ========================
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, write: if false;
+    }
+
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(uid) && isAdmin() && isValidAdminUser(incoming()) && incoming().created_at == request.time;
+      allow update: if isValidId(uid) && isAdmin() && isValidAdminUser(incoming()) && incoming().created_at == existing().created_at && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'name']);
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    match /app_meta/{metaId} {
+      allow get: if isValidId(metaId) && isAdmin();
+      allow list: if false;
+      allow create: if isValidId(metaId) && isAdmin() && isValidAppMeta(incoming()) && incoming().seeded_by == request.auth.uid && incoming().seeded_at == request.time;
+      allow update, delete: if false;
+    }
+
+    match /shop_profiles/{profileId} {
+      allow get: if isValidId(profileId);
+      allow list: if true;
+      allow create: if isValidId(profileId) && isAdmin() && isValidShopProfile(incoming()) && incoming().updated_at == request.time;
+      allow update: if isValidId(profileId) && isAdmin() && isValidShopProfile(incoming()) && incoming().updated_at == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'tagline', 'description', 'address', 'maps_url',
+          'open_hours', 'whatsapp_number', 'instagram_handle',
+          'hero_banner_url', 'payment_methods', 'updated_at'
+        ]);
+      allow delete: if false;
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+      allow create: if isValidId(categoryId) && isAdmin() && isValidCategory(incoming()) &&
+        incoming().created_at == request.time && incoming().updated_at == request.time;
+      allow update: if isValidId(categoryId) && isAdmin() && isValidCategory(incoming()) &&
+        incoming().created_at == existing().created_at &&
+        incoming().updated_at == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sort_order', 'updated_at']);
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    match /menus/{menuId} {
+      allow get: if isValidId(menuId) && (existing().is_deleted == false || isAdmin());
+      allow list: if resource.data.is_deleted == false || isAdmin();
+      allow create: if isValidId(menuId) && isAdmin() && isValidMenu(incoming()) &&
+        incoming().created_at == request.time &&
+        incoming().updated_at == request.time &&
+        exists(/databases/$(database)/documents/categories/$(incoming().category_id));
+      allow update: if isValidId(menuId) && isAdmin() && isValidMenu(incoming()) &&
+        incoming().created_at == existing().created_at &&
+        incoming().updated_at == request.time &&
+        exists(/databases/$(database)/documents/categories/$(incoming().category_id)) && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['is_available', 'updated_at']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['is_deleted', 'is_available', 'updated_at']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'category_id', 'category_name', 'name', 'description',
+            'base_price', 'image_url', 'is_available', 'is_best_seller',
+            'variants', 'updated_at'
+          ])
+        );
+      allow delete: if isValidId(menuId) && isAdmin();
+    }
+
+    match /order_counters/{dateKey} {
+      allow get: if isValidDateKey(dateKey);
+      allow list: if false;
+      allow create: if isValidDateKey(dateKey) && isValidOrderCounter(incoming()) &&
+        incoming().seq == 1 && incoming().updated_at == request.time;
+      allow update: if isValidDateKey(dateKey) && isValidOrderCounter(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['seq', 'updated_at']) &&
+        incoming().seq == existing().seq + 1 &&
+        incoming().updated_at == request.time;
+      allow delete: if false;
+    }
+
+    match /orders/{orderId} {
+      allow get: if isValidOrderId(orderId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidOrderId(orderId) && isValidOrder(incoming()) &&
+        incoming().status == 'pending' &&
+        incoming().created_at == request.time &&
+        incoming().updated_at == request.time &&
+        existsAfter(/databases/$(database)/documents/order_tracking/$(orderId));
+      allow update: if isValidOrderId(orderId) && isAdmin() && isValidOrder(incoming()) &&
+        incoming().created_at == existing().created_at &&
+        incoming().order_code == existing().order_code &&
+        incoming().customer_name == existing().customer_name &&
+        incoming().customer_whatsapp == existing().customer_whatsapp &&
+        incoming().total_amount == existing().total_amount &&
+        incoming().updated_at == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updated_at']) &&
+        isValidStatusTransition(existing().status, incoming().status);
+      allow delete: if false;
+
+      match /items/{itemId} {
+        allow get: if isValidOrderId(orderId) && isValidId(itemId) && isAdmin();
+        allow list: if isValidOrderId(orderId) && isAdmin();
+        allow create: if isValidOrderId(orderId) && isValidId(itemId) &&
+          isValidOrderItem(incoming()) &&
+          incoming().order_id == orderId &&
+          getAfter(/databases/$(database)/documents/orders/$(orderId)).data.status == 'pending' &&
+          exists(/databases/$(database)/documents/menus/$(incoming().menu_id));
+        allow update, delete: if false;
+      }
+    }
+
+    match /order_tracking/{orderId} {
+      allow get: if isValidOrderId(orderId);
+      allow list: if false;
+      allow create: if isValidOrderId(orderId) && isValidOrderTracking(incoming()) &&
+        incoming().status == 'pending' &&
+        incoming().created_at == request.time &&
+        incoming().updated_at == request.time &&
+        existsAfter(/databases/$(database)/documents/orders/$(orderId));
+      allow update: if isValidOrderId(orderId) && isAdmin() && isValidOrderTracking(incoming()) &&
+        incoming().created_at == existing().created_at &&
+        incoming().order_code == existing().order_code &&
+        incoming().total_amount == existing().total_amount &&
+        incoming().updated_at == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updated_at']) &&
+        isValidStatusTransition(existing().status, incoming().status);
+      allow delete: if false;
+
+      match /items/{itemId} {
+        allow get: if isValidOrderId(orderId) && isValidId(itemId);
+        allow list: if isValidOrderId(orderId);
+        allow create: if isValidOrderId(orderId) && isValidId(itemId) &&
+          isValidOrderItem(incoming()) &&
+          incoming().order_id == orderId &&
+          getAfter(/databases/$(database)/documents/order_tracking/$(orderId)).data.status == 'pending' &&
+          exists(/databases/$(database)/documents/menus/$(incoming().menu_id));
+        allow update, delete: if false;
+      }
+    }
+  }
+}

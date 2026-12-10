@@ -1,0 +1,6 @@
+{
+  "name": "Terpaku Kopi — Coffee Shop Ordering & Storefront",
+  "description": "Aplikasi pemesanan kopi dan manajemen kedai untuk Terpaku Kopi dengan katalog interaktif, kustomisasi varian, pelacakan pesanan real-time, dan dashboard admin.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,519 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Registered administrator user record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 5,
+          "maxLength": 160,
+          "description": "Admin email address."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "description": "Admin display name."
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["email", "name", "created_at"]
+    },
+    "AppMeta": {
+      "title": "AppMeta",
+      "description": "One-time application metadata sentinel document (e.g., initial seed state).",
+      "type": "object",
+      "properties": {
+        "seeded": {
+          "type": "boolean",
+          "description": "Whether initial catalog seed completed."
+        },
+        "seeded_by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Admin UID that executed the seed."
+        },
+        "seeded_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of initial seed."
+        }
+      },
+      "required": ["seeded", "seeded_by", "seeded_at"]
+    },
+    "ShopProfile": {
+      "title": "ShopProfile",
+      "description": "Public coffee shop storefront configuration and contact profile.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100,
+          "description": "Coffee shop name."
+        },
+        "tagline": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 200,
+          "description": "Hero tagline copy."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000,
+          "description": "About section description."
+        },
+        "address": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 250,
+          "description": "Store street address."
+        },
+        "maps_url": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400,
+          "pattern": "^$|^https?://",
+          "description": "Google Maps URL."
+        },
+        "open_hours": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 100,
+          "description": "Operating hours display string."
+        },
+        "whatsapp_number": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 25,
+          "description": "Public store WhatsApp number."
+        },
+        "instagram_handle": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60,
+          "description": "Instagram handle."
+        },
+        "hero_banner_url": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 600,
+          "description": "Hero banner image URL."
+        },
+        "payment_methods": {
+          "type": "array",
+          "description": "Active payment method labels (max 6)."
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last server update timestamp."
+        }
+      },
+      "required": [
+        "name",
+        "tagline",
+        "description",
+        "address",
+        "maps_url",
+        "open_hours",
+        "whatsapp_number",
+        "instagram_handle",
+        "hero_banner_url",
+        "payment_methods",
+        "updated_at"
+      ]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Coffee shop menu category.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60,
+          "description": "Category display name."
+        },
+        "sort_order": {
+          "type": "integer",
+          "description": "Non-negative display sort order."
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["name", "sort_order", "created_at", "updated_at"]
+    },
+    "MenuItem": {
+      "title": "MenuItem",
+      "description": "Coffee shop product item with variant configuration.",
+      "type": "object",
+      "properties": {
+        "category_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent category document ID."
+        },
+        "category_name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60,
+          "description": "Denormalized category display name."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100,
+          "description": "Menu item name."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 500,
+          "description": "Menu item description."
+        },
+        "base_price": {
+          "type": "integer",
+          "description": "Base price in IDR."
+        },
+        "image_url": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 600,
+          "description": "Image URL from Firebase Storage or asset path."
+        },
+        "is_available": {
+          "type": "boolean",
+          "description": "Whether the menu item is currently in stock."
+        },
+        "is_best_seller": {
+          "type": "boolean",
+          "description": "Best seller highlight flag."
+        },
+        "is_deleted": {
+          "type": "boolean",
+          "description": "Soft-delete flag."
+        },
+        "variants": {
+          "type": "object",
+          "description": "Structured variant options (temperatures, sizes, sugar_levels)."
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "category_id",
+        "category_name",
+        "name",
+        "description",
+        "base_price",
+        "image_url",
+        "is_available",
+        "is_best_seller",
+        "is_deleted",
+        "variants",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "OrderCounter": {
+      "title": "OrderCounter",
+      "description": "Monotonic daily sequence counter for generating #ORD-YYYYMMDD-XXX codes.",
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "description": "Current daily order sequence number."
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["seq", "updated_at"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Full customer order containing PII (admin-readable only).",
+      "type": "object",
+      "properties": {
+        "order_code": {
+          "type": "string",
+          "minLength": 14,
+          "maxLength": 24,
+          "pattern": "^#ORD-[0-9]{8}-[0-9]{3,}$",
+          "description": "Display order code (#ORD-YYYYMMDD-XXX)."
+        },
+        "customer_name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100,
+          "description": "Customer full name."
+        },
+        "customer_whatsapp": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 20,
+          "description": "Customer WhatsApp number (PII)."
+        },
+        "order_type": {
+          "type": "string",
+          "enum": ["dine_in", "takeaway"],
+          "description": "Service type."
+        },
+        "table_number": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 30,
+          "description": "Table number for dine-in orders."
+        },
+        "payment_method": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "description": "Selected payment method."
+        },
+        "total_amount": {
+          "type": "integer",
+          "description": "Total order amount in IDR."
+        },
+        "item_count": {
+          "type": "integer",
+          "description": "Number of line items in subcollection."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "processing", "ready", "completed", "cancelled"],
+          "description": "Order fulfillment status."
+        },
+        "created_date_jakarta": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "YYYY-MM-DD in Asia/Jakarta timezone for admin filtering."
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "order_code",
+        "customer_name",
+        "customer_whatsapp",
+        "order_type",
+        "table_number",
+        "payment_method",
+        "total_amount",
+        "item_count",
+        "status",
+        "created_date_jakarta",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "OrderItem": {
+      "title": "OrderItem",
+      "description": "Individual line item inside an order subcollection.",
+      "type": "object",
+      "properties": {
+        "order_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent order document ID."
+        },
+        "menu_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Referenced menu document ID."
+        },
+        "menu_name_snapshot": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100,
+          "description": "Menu name snapshot at order time."
+        },
+        "selected_variants": {
+          "type": "object",
+          "description": "Selected temperature, size, and sugar level."
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 100,
+          "description": "Customer preparation notes."
+        },
+        "quantity": {
+          "type": "integer",
+          "description": "Ordered quantity (1..99)."
+        },
+        "unit_price": {
+          "type": "integer",
+          "description": "Unit price in IDR."
+        },
+        "subtotal": {
+          "type": "integer",
+          "description": "Line item subtotal in IDR."
+        }
+      },
+      "required": [
+        "order_id",
+        "menu_id",
+        "menu_name_snapshot",
+        "selected_variants",
+        "notes",
+        "quantity",
+        "unit_price",
+        "subtotal"
+      ]
+    },
+    "OrderTracking": {
+      "title": "OrderTracking",
+      "description": "Public PII-safe order status projection keyed by order ID (no phone PII, list disabled).",
+      "type": "object",
+      "properties": {
+        "order_code": {
+          "type": "string",
+          "minLength": 14,
+          "maxLength": 24,
+          "pattern": "^#ORD-[0-9]{8}-[0-9]{3,}$",
+          "description": "Display order code (#ORD-YYYYMMDD-XXX)."
+        },
+        "customer_display": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Masked customer display name without phone PII."
+        },
+        "order_type": {
+          "type": "string",
+          "enum": ["dine_in", "takeaway"],
+          "description": "Service type."
+        },
+        "table_number": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 30,
+          "description": "Table number for dine-in orders."
+        },
+        "payment_method": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "description": "Selected payment method."
+        },
+        "total_amount": {
+          "type": "integer",
+          "description": "Total order amount in IDR."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "processing", "ready", "completed", "cancelled"],
+          "description": "Order fulfillment status."
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "order_code",
+        "customer_display",
+        "order_type",
+        "table_number",
+        "payment_method",
+        "total_amount",
+        "status",
+        "created_at",
+        "updated_at"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Registered administrator UIDs allowed to manage the shop."
+    },
+    "/app_meta/{metaId}": {
+      "schema": { "$ref": "#/entities/AppMeta" },
+      "description": "One-time initialization sentinel documents."
+    },
+    "/shop_profiles/{profileId}": {
+      "schema": { "$ref": "#/entities/ShopProfile" },
+      "description": "Storefront profile configuration (singleton doc id 'main')."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Menu categories ordered by sort_order."
+    },
+    "/menus/{menuId}": {
+      "schema": { "$ref": "#/entities/MenuItem" },
+      "description": "Menu catalog items."
+    },
+    "/order_counters/{dateKey}": {
+      "schema": { "$ref": "#/entities/OrderCounter" },
+      "description": "Daily order sequence counters keyed by YYYYMMDD."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Full customer orders with PII, restricted to admins for read/update."
+    },
+    "/orders/{orderId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/OrderItem" },
+      "description": "Order line items subcollection under each order."
+    },
+    "/order_tracking/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderTracking" },
+      "description": "Public PII-safe order tracking status documents (single-get only, list denied)."
+    },
+    "/order_tracking/{orderId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/OrderItem" },
+      "description": "Public receipt line items under order_tracking/{orderId}."
+    }
+  }
+}
